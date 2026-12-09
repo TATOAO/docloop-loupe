@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below. Redistributions must also carry the NOTICE file (Apache-2.0, section 4(d))."
+type: software
+title: "docloop-loupe"
+abstract: "Comparator for DOCX and PDF: finds page-by-page and content differences and locates them down to the character."
+authors:
+  - alias: TATOAO
+repository-code: "https://github.com/TATOAO/docloop-loupe"
+license: Apache-2.0
