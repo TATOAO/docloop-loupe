@@ -1,0 +1,26 @@
+# Every commit in a pull request must carry a Developer Certificate of Origin sign-off
+# (CONTRIBUTING.md; docloop-spec 07-collaboration.md section 6.1).
+name: dco
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  signoff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Every commit is signed off
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          missing=0
+          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            if ! git log -1 --format=%B "$c" | grep -qE '^Signed-off-by: .+ <.+@.+>$'; then
+              echo "::error::commit $c has no Signed-off-by line. Use 'git commit -s'; see CONTRIBUTING.md."
+              missing=1
+            fi
+          done
+          exit $missing
