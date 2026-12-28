@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import cv2 as cv
 import numpy as np
@@ -14,11 +15,19 @@ SIDES = ("left", "right")
 MIN_SUPPORT = 80
 MIN_INK = 145
 MIN_ISOLATED = 66
+MIN_CHROMA = 38
 MIN_SCORE = .64
 MIN_SCAN_DPI = 125
 SMALL_MARK = 20
 MANY_REGIONS = 30
 MAX_REGIONS = 500
+
+
+@dataclass
+class Mark:
+    box: tuple[int, int, int, int]
+    pixels: int
+    signal: str = "ink"
 
 
 def unmatched(a, b, binary=False, radius=1):
@@ -99,13 +108,20 @@ def _details(ref, other, transform, mapping, origin, pale, strokes):
     # A coloured stamp must not turn exposure shifts elsewhere on grey
     # paper into colour changes. Check hue only where either side has colour.
     left, right = _chroma(ref.rgb), _chroma(other.rgb)
+    left_peak, right_peak = left.max(), right.max()
     colour = None
-    if max(left.max(), right.max()) >= 38:
-        colour = cv.compare(cv.max(*project_pair(left, right)), 38, cv.CMP_GE)
+    lost = []
+    if not ref.scan and left_peak >= MIN_CHROMA and right_peak == 0:
+        # A greyscale copy loses every coloured pixel, including the fill
+        # behind the text. Group those pixels separately in reference
+        # coordinates so they cannot swallow a smaller luminance change.
+        lost = groups(cv.compare(left, MIN_CHROMA, cv.CMP_GE), 3, signal="colour_loss")
+    elif max(left_peak, right_peak) >= MIN_CHROMA:
+        colour = cv.compare(cv.max(*project_pair(left, right)), MIN_CHROMA, cv.CMP_GE)
     del left, right
     binary = ref.bilevel or other.bilevel
     if binary and colour is None:
-        return np.zeros_like(pale), None
+        return np.zeros_like(pale), None, lost
     channels = (0, 1, 2) if colour is not None else (None,)
     energy = np.zeros(pale.shape, np.float32)
     residual = np.zeros_like(energy)
@@ -150,10 +166,10 @@ def _details(ref, other, transform, mapping, origin, pale, strokes):
         if cv.countNonZero(centre):
             energy *= .25
             fine = cv.dilate(centre, None) & cv.compare(residual, energy, cv.CMP_GT)
-    return mask, fine
+    return mask, fine, lost
 
 
-def groups(residual, minimum, *, require_core=False, trim_fine=None):
+def groups(residual, minimum, *, require_core=False, trim_fine=None, signal="ink"):
     """Group nearby signals and optionally trim the short-stroke mask in place."""
     if not cv.countNonZero(residual):
         return []
@@ -180,8 +196,8 @@ def groups(residual, minimum, *, require_core=False, trim_fine=None):
         if require_core and cv.countNonZero(cv.compare(pixels, 2 * MIN_SUPPORT, cv.CMP_GT)) < 2:
             continue
         dx, dy, width, height = cv.boundingRect(pixels)
-        result.append(((x + dx, y + dy, x + dx + width, y + dy + height), n))
-    return sorted(result, key=lambda item: (item[0][1], item[0][0]))
+        result.append(Mark((x + dx, y + dy, x + dx + width, y + dy + height), n, signal))
+    return sorted(result, key=lambda mark: mark.box[1::-1])
 
 
 def _canvas(ref, other, matrix):
@@ -198,7 +214,20 @@ def _canvas(ref, other, matrix):
 
 
 def _noisy(marks):
-    return sum(n < SMALL_MARK for _, n in marks) >= 8
+    return sum(mark.pixels < SMALL_MARK for mark in marks) >= 8
+
+
+def _with_colour_loss(marks, lost):
+    # A fill that also turned white (e.g. on a fax) can trigger both
+    # passes. Count it once if all four edges agree to within two pixels.
+    # Keep smaller marks inside it. Very busy pages go to full review.
+    if max(len(marks), len(lost)) > MAX_REGIONS:
+        return marks + lost
+    result = list(lost)
+    for mark in marks:
+        if not any(all(abs(a - b) <= 2 for a, b in zip(mark.box, fill.box)) for fill in lost):
+            result.append(mark)
+    return sorted(result, key=lambda mark: mark.box[1::-1])
 
 
 def _scan(ref, other, dpi):
@@ -224,6 +253,16 @@ def _scan(ref, other, dpi):
         net = cv.absdiff(cv.blur(base, (7, 7)), cv.blur(aligned, (7, 7)))
         strokes = cv.compare(mask, 0, cv.CMP_GT) & cv.compare(net, 25, cv.CMP_GE)
         del net
+        # A rounded corner can have support only on the diagonal. Look
+        # one pixel beyond a shared 9x9 block. At an outer corner ink
+        # covers at most a quarter of the local patch. Inside a dark
+        # fill, keep testing light punctuation against the surrounding ink.
+        shared = cv.compare(cv.min(base, aligned), MIN_SUPPORT, cv.CMP_GE)
+        solid = cv.erode(shared, np.ones((9, 9), np.uint8))
+        corner = cv.dilate(solid, np.ones((11, 11), np.uint8))
+        corner &= cv.compare(cv.blur(shared, (9, 9)), 64, cv.CMP_LE)
+        strokes &= cv.bitwise_not(corner)
+        del shared, solid, corner
     pale = cv.bitwise_or(faint(base, aligned), faint(aligned, base))
     if not binary:
         # With two pixels of clear paper even a short, softened stroke
@@ -232,12 +271,13 @@ def _scan(ref, other, dpi):
         isolated = pale & cv.max(base, aligned)
         mask = cv.max(mask, cv.add(isolated, isolated))
         del isolated
-    details, fine = _details(ref, other, transform, mapping, (x, y), pale, strokes)
+    details, fine, lost = _details(ref, other, transform, mapping, (x, y), pale, strokes)
     del strokes
     mask |= details
     if cv.countNonZero(pale):
         # Require coherent pale marks to avoid amplifying isolated JPEG noise.
-        for (l, t, r, d), _ in groups(pale, 15):
+        for mark in groups(pale, 15):
+            l, t, r, d = mark.box
             mask[t:d, l:r] |= pale[t:d, l:r]
     raw = groups(mask, 3, require_core=True, trim_fine=fine)
     # Widespread weak edges can be a font substitution. Avoid promoting
@@ -248,19 +288,22 @@ def _scan(ref, other, dpi):
         mask |= fine
         raw = groups(mask, 3, require_core=True)
     del fine
-    edges = set()
     if len(raw) <= MAX_REGIONS and _noisy(raw):
         # Rasterizers and substitute fonts can move many stroke edges by
         # a fraction of a point. Keep weak marks in the review evidence,
         # so a whole page of them does not bury a missing digit or a stamp.
         clear = unmatched(base, aligned, binary, 2) | unmatched(aligned, support, binary, 2) | pale
         clear |= details
-        for index, ((l, t, r, d), n) in enumerate(raw):
-            if n < 50 and cv.countNonZero(clear[t:d, l:r]) < 3:
-                edges.add(index)
-    marks = [((l + x, t + y, r + x, d + y), n) for (l, t, r, d), n in raw]
+        for mark in raw:
+            l, t, r, d = mark.box
+            if mark.pixels < 50 and cv.countNonZero(clear[t:d, l:r]) < 3:
+                mark.signal = "edge"
+    for mark in raw:
+        l, t, r, d = mark.box
+        mark.box = (l + x, t + y, r + x, d + y)
+    marks = _with_colour_loss(raw, lost) if lost else raw
     aligned = aligned[-y:a.shape[0]-y, -x:a.shape[1]-x]
-    return m, score, aligned, marks, (mapping, x, y) if mapping is not None else None, edges
+    return m, score, aligned, marks, (mapping, x, y) if mapping is not None else None
 
 
 def _digital(ref, other):
@@ -317,9 +360,8 @@ def per_page(left, right, diffs, extras):
     densities = [s.source_px * 72 / max(ref.size) for s in (ref, other) if s.scan and s.source_px]
     if densities:
         info["estimated_scan_dpi"] = round(min(densities))
-    edges = set()
     if other.scan:
-        m, score, aligned, marks, local, edges = _scan(ref, other, info.get("estimated_scan_dpi", 300))
+        m, score, aligned, marks, local = _scan(ref, other, info.get("estimated_scan_dpi", 300))
         info.update(method="registered", reference=SIDES[int(swap)], score=round(score, 5),
                     bilevel=ref.bilevel or other.bilevel,
                     reference_to_scan_px=m.round(6).tolist(), local_correction=bool(local))
@@ -342,10 +384,12 @@ def per_page(left, right, diffs, extras):
         if info["review"] == "alignment" and len(marks) > MANY_REGIONS:
             info["unreliable_regions"] = len(marks)
             return info
+        edges = sum(mark.signal == "edge" for mark in marks)
         if edges:
             diffs[-1]["evidence"] = {"edge_marks": edge_marks}
-            diffs[-1]["message"] += f" See evidence for {len(edges)} small marks along stroke edges."
-    for index, (box, n) in enumerate(marks):
+            diffs[-1]["message"] += f" See evidence for {edges} small marks along stroke edges."
+    for mark in marks:
+        box, n = mark.box, mark.pixels
         touched = context(ref, box)
         if other.scan and len(touched) > 1:
             # A one-pixel fringe can touch the next letter in tightly set
@@ -361,7 +405,7 @@ def per_page(left, right, diffs, extras):
         places = [ref.location(boxes[0]), other.location(boxes[1])]
         if places[0] and touched:
             places[0]["text"] = excerpt(touched)
-        if review and index in edges:
+        if review and mark.signal == "edge":
             if swap:
                 places.reverse()
             edge_marks.append({"left": places[0], "right": places[1], "residual_pixels": n})
@@ -372,6 +416,9 @@ def per_page(left, right, diffs, extras):
                 places[1]["text"] = text
         evidence = {"residual_pixels": n}
         message = "Visible ink differs"
+        if mark.signal == "colour_loss":
+            evidence["colour_loss"] = True
+            message = "Colour is missing from the greyscale scan. Check the text here on both originals"
         if other.scan and not ref.scan and places[0] and info.get("review") not in ("alignment", "motion"):
             scan_side = SIDES[int(not swap)]
             suggestion = extras.reading(ref, aligned, rect, touched, scan_side)

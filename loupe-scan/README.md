@@ -128,6 +128,7 @@ previews and retry in a fresh output directory.
 | `x-loupe-scan.verdict` | `differences` means at least the listed changes. `no_change_detected` means nothing exceeded the detector's limits. For `review`, inspect the warnings and all named pages, even when other findings are present. |
 | `x-loupe-scan.pages` | Page correspondence, which sides look scanned, and the method. For registered pages, the reference-to-scan matrix acts on the analysis rasters before any small local correction. The score measures global ink overlap. |
 | `visual.region` | Residual ink, with approximate native text where available. Severity is the residual pixel count divided by that count plus 90. Scan confidence is the page registration score capped at 0.95, or 0.5 on pages flagged for review. Verify both boxes. |
+| `evidence.colour_loss` | The digital page has colour here and the scan is entirely greyscale. The box covers the missing colour. Check the text inside it on both originals, even if there is no separate text finding. |
 | `layout.page_count` | An unpaired page. Severity is the absolute page count delta divided by itself plus one. |
 | `layout.position` | A page extent change on two digital pages, with the same formula applied to the sum of absolute size changes in points. |
 | `x-loupe-scan.review` | The page needs manual review. The response is `partial`. When many tiny marks occur, `evidence.edge_marks` lists the locations of weak stroke-edge signals on both originals. Poor alignment with over 30 candidate regions gives only a full-page warning. |
@@ -135,6 +136,18 @@ previews and retry in a fresh output directory.
 `first_divergence` names the first finding in page order. Findings are
 independent roots. No edit history or causal relationship between them is
 inferred. A single changed sentence, stamp or insertion can give several boxes.
+
+For example, a yellow cell containing `1358.00` loses its colour in a
+greyscale copy even when the amount stays the same. The comparator checks
+brightness separately so a change to `1356.00` can give a second, smaller
+box around the changed digit. The text quoted on the digital side comes
+from the original PDF. Read the scan itself to verify the amount.
+
+When the fill turns white or merges with the letters, one colour-loss
+box can cover the whole cell even if the amount was also removed. A
+colour cast or even a single coloured stamp on the scan keeps the page
+in the RGB comparison path, where a fill and a text change can also
+share one box.
 
 The three standard metrics keep their definitions. `page_count_delta` is
 right minus left. `visual_region_count` counts only `visual.region`.
@@ -176,7 +189,9 @@ with no local findings. The raw ratio never decides the verdict.
    can come from rounding during rasterization, so only small groups of
    pixels get this extra check. It skips bilevel scans, low resolution,
    poor alignment and pages already crowded with weak marks. Isolated
-   marks have a wider search for nearby ink.
+   marks have a wider search for nearby ink. At a solid corner common to
+   both pages, the short-stroke check also accepts diagonal support.
+   This avoids promoting rounding at the two edges to a new mark.
 
    Low contrast, colour bleed, subtle opacity, fine strokes,
    punctuation, near-identical glyphs and changes beside a large mark

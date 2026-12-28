@@ -203,6 +203,78 @@ class TestContrast(unittest.TestCase):
                     x, y, u, v = mark[side]["bbox"]
                     self.assertTrue(18 < x < 60 < u < 102 and 213 < y < 220 < v < 227, mark)
 
+    def test_greyscale_copy_separates_lost_colour_from_digit_change(self):
+        def cell(amount):
+            return receipt("", extra="1 1 0 rg 135 100 70 18 re f 0 g " + text(140, 135, amount))
+
+        for amount in (ORIGINAL, EDITED):
+            paper, _ = scan(cell(amount), dpi=300, noisy=True)
+            for reverse in (False, True):
+                with self.subTest(amount=amount, reverse=reverse):
+                    page, diffs = compare_copy(cell(ORIGINAL), paper.convert("L"), reverse)
+                    self.assertNotIn("review", page)
+                    self.assertTrue(all(d["kind"] == "visual.region" for d in diffs))
+                    losses = [d for d in diffs if d["evidence"].get("colour_loss")]
+                    self.assertEqual(len(losses), 1, diffs)
+                    self.assertIn("Check the text", losses[0]["message"])
+                    edits = [d for d in diffs if d not in losses]
+                    self.assertEqual(len(edits), int(amount == EDITED), diffs)
+                    for side in ("left", "right"):
+                        x, y, u, v = losses[0][side]["bbox"]
+                        self.assertTrue(132 < x < 140 and 200 < u < 209 and y < 130 < v)
+                        if edits:
+                            x, y, u, v = edits[0][side]["bbox"]
+                            self.assertTrue(x < 164 < u and y < 130 < v and u - x < 9, edits)
+                    if edits:
+                        self.assertEqual(edits[0]["right" if reverse else "left"]["text"], "8")
+
+    def test_bleached_fill_counts_once_when_brightness_also_changes(self):
+        # The orange background turns white on a fax. Its colour and
+        # brightness both change, even when the amount stays the same.
+        def cell(amount):
+            return receipt("", extra="1 .75 0 rg 135 100 70 18 re f 0 g " + text(140, 135, amount))
+
+        for amount in (ORIGINAL, EDITED):
+            image, _ = scan(cell(amount), dpi=300, noisy=True)
+            paper = image.convert("L").point(lambda v: 255 if v > 127 else 0)
+            page, diffs = compare_copy(cell(ORIGINAL), paper)
+            self.assertTrue(page["bilevel"])
+            self.assertEqual(len(diffs), 1 + int(amount == EDITED), diffs)
+            self.assertTrue(diffs[0]["evidence"]["colour_loss"])
+            if amount == EDITED:
+                self.assertEqual(diffs[1]["left"]["text"], "8")
+
+    def test_rounding_at_fill_corners_and_a_real_mark(self):
+        for dpi, rect in ((150, "151.3 100 80.7 18"), (200, "150 100 90 22")):
+            with self.subTest(dpi=dpi):
+                box = receipt("", extra=f"{rect} re f")
+                self.assertEqual(compare(box, box, dpi, False)[1], [])
+                # Add a small square of ink next to the bottom left corner.
+                page, diffs = compare(box, box + " 149 98 2 2 re f", dpi, False)
+                self.assertNotIn("review", page)
+                self.assertEqual(len(diffs), 1, diffs)
+                for side in ("left", "right"):
+                    x, y, u, v = diffs[0][side]["bbox"]
+                    self.assertTrue(x < 150 < u and y < 141 < v and u - x < 5, diffs)
+
+    def test_light_comma_inside_a_dark_fill(self):
+        # Shared dark ink surrounds the tail. It is not an outer corner.
+        def cell(amount):
+            return receipt("", extra="0 0 .4 rg 134 98 90 22 re f 1 .75 .7 rg "
+                           + text(140, 135, amount, 11))
+
+        comma = cell("1358,00")
+        self.assertEqual(compare(comma, comma, 200, True)[1], [])
+        page, diffs = compare(comma, cell(ORIGINAL), 200, True)
+        self.assertNotIn("review", page)
+        self.assertEqual(len(diffs), 1, diffs)
+        self.assertEqual(diffs[0]["left"]["text"], ",")
+        for side in ("left", "right"):
+            x, y, u, v = diffs[0][side]["bbox"]
+            self.assertAlmostEqual((x + u) / 2, 166, delta=3)
+            self.assertAlmostEqual((y + v) / 2, 135, delta=3)
+            self.assertLess(u - x, 5)
+
     def test_soft_comma_tail_and_faint_noise(self):
         source = receipt(extra="100 24 1 1 re f 140 24 1 1 re f")
         paper, _ = scan(source, dpi=288)
