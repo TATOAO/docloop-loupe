@@ -6,9 +6,10 @@ import numpy as np
 
 
 def ink(rgb):
-    """Darkness relative to nearby paper. Keep solid areas and coloured marks."""
-    r, g, b = cv.split(rgb)
-    grey = cv.min(cv.min(r, g), b)
+    """Darkness relative to nearby paper, for registration and grey strokes."""
+    # A saturated highlight can share a zero channel with the text on it.
+    # Use luminance for geometry. The comparison also checks RGB separately.
+    grey = cv.cvtColor(rgb, cv.COLOR_RGB2GRAY)
     paper = cv.dilate(grey, np.ones((35, 35), np.uint8))
     # Blank paper can occupy 99% of a page. Do not let small brightness
     # fluctuations swamp the registration score of a short receipt.
@@ -87,6 +88,24 @@ def _score(a, b, matrix):
     return float(min(1, cv.multiply(a, aligned, dtype=cv.CV_32F).sum(dtype=np.float64) / max(1, norm)))
 
 
+def _turns(a, b):
+    """Exact pixel-centre maps for scans rotated without resampling."""
+    h, w = a.shape
+    if b.shape == (h, w):
+        yield np.float64([[-1, 0, w-1], [0, -1, h-1]])
+    if b.shape == (w, h):
+        yield np.float64([[0, 1, 0], [-1, 0, w-1]])
+        yield np.float64([[0, -1, h-1], [1, 0, 0]])
+
+
+def _shift(a, aligned, matrix):
+    (x, y), score = cv.phaseCorrelate(np.float32(a), np.float32(aligned))
+    if score > .1 and np.isfinite([x, y]).all():
+        shifted = matrix.copy()
+        shifted[:, 2] += matrix[:, :2] @ [x, y]
+        yield shifted
+
+
 def register(reference, scan):
     """Return the reference-to-scan affine map and a global agreement score."""
     factor = min(1, 1400 / max(reference.shape))
@@ -99,16 +118,25 @@ def register(reference, scan):
     a, b = reduced(reference), reduced(scan)
     candidates = [np.eye(2, 3)]
     if a.shape == b.shape:
-        (x, y), score = cv.phaseCorrelate(np.float32(a), np.float32(b))
-        if score > .1 and np.isfinite([x, y]).all():
-            candidates.append(np.float64([[1, 0, x], [0, 1, y]]))
+        candidates.extend(_shift(a, b, candidates[0]))
     if _score(a, b, candidates[0]) < .96:
+        candidates.extend(_turns(a, b))
         candidates.extend(_coarse(a, b))
     blurred = [cv.GaussianBlur(im, (7, 7), 1.5) for im in (a, b)]
-    best = max(candidates, key=lambda m: _score(*blurred, m)).copy()
+    score, best = max(((_score(*blurred, m), m) for m in candidates), key=lambda pair: pair[0])
+    # Repeated rows may agree on the skew but match a different row.
+    # Check translation again on the deskewed thumbnail before tracking.
+    if score < .96 and not np.array_equal(best[:, :2], np.eye(2)):
+        for shifted in _shift(a, warp(b, best, a.shape), best):
+            if _score(*blurred, shifted) > score:
+                best = shifted
     best[:, 2] /= factor
     refined = [best, *_refine(reference, scan, best)]
+    # Scaling a translation such as (width - 1) back from the thumbnail
+    # can be off by a pixel or more. Score the exact turn at full size too.
+    refined.extend(m for m in _turns(reference, scan) if np.array_equal(np.rint(best[:, :2]), m[:, :2]))
     return max(((m, _score(reference, scan, m)) for m in refined), key=lambda pair: pair[1])
+
 
 def paper_map(a, aligned):
     """Correct small, widespread roller distortion. Leave isolated moves alone."""

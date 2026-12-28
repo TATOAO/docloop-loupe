@@ -8,11 +8,12 @@ import numpy as np
 
 from alignment import ink, paper_map, project, register, warp
 from documents import Limit, check_size
-from evidence import context, excerpt, expand, union
+from evidence import context, excerpt, expand, intersects, union
 
 SIDES = ("left", "right")
 MIN_SUPPORT = 80
 MIN_INK = 145
+MIN_ISOLATED = 66
 MIN_SCORE = .64
 MAX_REGIONS = 500
 
@@ -24,7 +25,8 @@ def unmatched(a, b, binary=False, radius=1):
     # Binarising a scan moves the edge as the threshold crosses grey pixels.
     # Require stronger support at the centre of such a change.
     dark, light = (175, 53) if binary else (MIN_INK, MIN_SUPPORT)
-    return cv.bitwise_and(cv.compare(a, dark, cv.CMP_GT), cv.compare(neighbours, light, cv.CMP_LT))
+    mask = cv.bitwise_and(cv.compare(a, dark, cv.CMP_GT), cv.compare(neighbours, light, cv.CMP_LT))
+    return mask if binary else mask & cv.subtract(a, neighbours)
 
 
 def support_for_binary(base, aligned):
@@ -41,28 +43,102 @@ def support_for_binary(base, aligned):
 def faint(a, b, *, colour=False):
     # A second pass for pencil and highlights, safely away from edges where
     # a dark stroke is only lighter due to scanner blur.
-    nearby = cv.dilate(b, np.ones((5, 5), np.uint8))
-    strong = cv.bitwise_and(cv.compare(a, 66, cv.CMP_GT), cv.compare(nearby, 38, cv.CMP_LT))
+    # JPEG subsampling can spread colour by several pixels and attenuate
+    # a dot in just one channel. Require stronger evidence in that pass.
+    nearby = cv.dilate(b, np.ones((9, 9) if colour else (5, 5), np.uint8))
+    minimum = MIN_SUPPORT if colour else MIN_ISOLATED
+    strong = cv.bitwise_and(cv.compare(a, minimum, cv.CMP_GT), cv.compare(nearby, 38, cv.CMP_LT))
     # A patch well inside a pale stroke can be useful even when its edges
     # are too noisy to distinguish from JPEG ringing.
-    core = cv.erode(a, np.ones((3, 3), np.uint8))
+    core = cv.erode(a, np.ones((5, 5) if colour else (3, 3), np.uint8))
     pale = cv.bitwise_and(cv.compare(core, 42, cv.CMP_GT), cv.compare(nearby, 30, cv.CMP_LT))
     if colour:
         strong |= cv.compare(cv.subtract(core, nearby), 85, cv.CMP_GT)
     return strong | pale
 
 
-def chroma(rgb):
-    # Independent of grey level. A red bar and a blue one can both have
-    # exactly the same darkness. Ignore slight scanner colour casts.
+def _chroma(rgb):
     r, g, b = cv.split(rgb)
-    grey = cv.min(cv.min(r, g), b)
-    if cv.norm(cv.max(cv.max(r, g), b), grey, cv.NORM_INF) < 38:
-        return None
-    return cv.merge([cv.subtract(channel, grey) for channel in (r, g, b)])
+    return cv.subtract(cv.max(cv.max(r, g), b), cv.min(cv.min(r, g), b))
 
 
-def groups(residual, minimum):
+def _plane(rgb, index):
+    channel = cv.cvtColor(rgb, cv.COLOR_RGB2GRAY) if index is None else cv.extractChannel(rgb, index)
+    return cv.bitwise_not(channel)
+
+
+def _detail(channel, sigma):
+    # Compare a stroke to its own surroundings. Centring the signed contrast
+    # at 128 keeps the result in a byte and cancels a slow change of exposure.
+    smooth = cv.GaussianBlur(channel, (7, 7), sigma)
+    return cv.addWeighted(smooth, .5, cv.blur(smooth, (31, 31)), -.5, 128)
+
+
+def _outside(a, b):
+    """Distance outside the range of shades one pixel away on the other page."""
+    cross = cv.getStructuringElement(cv.MORPH_CROSS, (3, 3))
+    return cv.max(cv.subtract(a, cv.dilate(b, cross)), cv.subtract(cv.erode(b, cross), a))
+
+
+def _details(ref, other, transform, mapping, x, y, pale):
+    """Look for local changes in contrast, including light text on a dark fill."""
+    h, w = ref.rgb.shape[:2]
+
+    def project_pair(left, right):
+        a = np.zeros_like(pale)
+        a[-y:h-y, -x:w-x] = left
+        b = warp(right, transform, pale.shape)
+        if mapping is not None:
+            b = cv.remap(b, mapping, None, cv.INTER_LINEAR)
+        return a, b
+
+    # A coloured stamp must not turn exposure shifts elsewhere on grey
+    # paper into colour changes. Check hue only where either side has colour.
+    left, right = _chroma(ref.rgb), _chroma(other.rgb)
+    colour = None
+    if max(left.max(), right.max()) >= 38:
+        colour = cv.compare(cv.max(*project_pair(left, right)), 38, cv.CMP_GE)
+    del left, right
+    binary = ref.bilevel or other.bilevel
+    if binary and colour is None:
+        return np.zeros_like(pale)
+    channels = (0, 1, 2) if colour is not None else (None,)
+    energy = np.zeros(pale.shape, np.float32)
+    residual = np.zeros_like(energy)
+    patch = np.ones((15, 15), np.uint8)
+    # Work one plane at a time. Pad inverted channels with paper, as for ink.
+    for i in channels:
+        a, b = project_pair(_plane(ref.rgb, i), _plane(other.rgb, i))
+        if colour is not None:
+            pale |= colour & (faint(a, b, colour=True) | faint(b, a, colour=True))
+        # A mark changes the mean around it too. Require a real transition
+        # in the underlying difference within two pixels. A uniform paper
+        # tint plus this surrounding halo can otherwise enlarge the box.
+        delta = cv.addWeighted(a, .5, b, -.5, 128)
+        swing = cv.morphologyEx(delta, cv.MORPH_GRADIENT, np.ones((5, 5), np.uint8))
+        changed = cv.compare(cv.absdiff(a, b), 10, cv.CMP_GT) & cv.compare(swing, 7, cv.CMP_GT)
+        # A digital edge is sharper than its resampled copy.
+        a, b = _detail(a, .75 if ref.scan else 1.25), _detail(b, .75)
+        span = cv.subtract(cv.dilate(cv.max(a, b), patch), cv.erode(cv.min(a, b), patch))
+        cv.accumulateSquare(span, energy)
+        cv.accumulateSquare(cv.max(_outside(a, b), _outside(b, a)), residual, mask=changed)
+    # Compare RGB distances, so a single blurred channel doesn't outweigh
+    # two matching ones. Require half the local contrast and a noise floor
+    # of 14 levels RMS before the signed contrast was scaled to fit a byte.
+    energy *= .25
+    cv.max(energy, 7**2 * len(channels), dst=energy)
+    mask = cv.compare(residual, energy, cv.CMP_GT)
+    if binary:
+        # Thresholding can change every grey edge. Still report lost colour,
+        # such as a yellow highlight that becomes white on a fax.
+        mask &= colour
+    # A two-by-two core excludes isolated colour speckles and single-pixel
+    # edges. Use opposite anchors so the opening doesn't shift the result.
+    core = np.ones((2, 2), np.uint8)
+    return cv.dilate(cv.erode(mask, core), core, anchor=(0, 0))
+
+
+def groups(residual, minimum, *, require_core=False):
     """Bridge gaps inside a word, then shrink each box back to the actual evidence."""
     if not cv.countNonZero(residual):
         return []
@@ -77,6 +153,11 @@ def groups(residual, minimum):
         pixels = cv.bitwise_and(patch, patch, mask=cv.compare(labels[y:y+h, x:x+w], i, cv.CMP_EQ))
         n = cv.countNonZero(pixels)
         if n < minimum:
+            continue
+        # A long antialiased edge can move by a pixel on resampling. Require
+        # two pixels exceeding twice the support threshold after subtraction.
+        # Independent pale and local-contrast matches already carry 255.
+        if require_core and cv.countNonZero(cv.compare(pixels, 2 * MIN_SUPPORT, cv.CMP_GT)) < 2:
             continue
         dx, dy, width, height = cv.boundingRect(pixels)
         result.append(((x + dx, y + dy, x + dx + width, y + dy + height), n))
@@ -102,7 +183,7 @@ def _noisy(marks):
 
 def _scan(ref, other):
     a, b = ink(ref.rgb), ink(other.rgb)
-    if max(a.max(), b.max()) < MIN_INK:
+    if not cv.countNonZero(a) or not cv.countNonZero(b):
         m, score = np.eye(2, 3), 0.0
     else:
         m, score = register(a, b)
@@ -114,29 +195,29 @@ def _scan(ref, other):
             aligned = cv.remap(aligned, mapping, None, cv.INTER_LINEAR)
     binary = ref.bilevel or other.bilevel
     support = support_for_binary(base, aligned) if other.bilevel else base
-    mask = cv.bitwise_or(unmatched(base, aligned, binary), unmatched(aligned, support, binary))
+    mask = cv.max(unmatched(base, aligned, binary), unmatched(aligned, support, binary))
     pale = cv.bitwise_or(faint(base, aligned), faint(aligned, base))
-    first, second = chroma(ref.rgb), chroma(other.rgb)
-    if first is not None or second is not None:
-        colour = np.zeros((*base.shape, 3), np.uint8)
-        if first is not None:
-            colour[-y:a.shape[0]-y, -x:a.shape[1]-x] = first
-        other_colour = warp(second, transform, base.shape) if second is not None else np.zeros_like(colour)
-        if mapping is not None:
-            other_colour = cv.remap(other_colour, mapping, None, cv.INTER_LINEAR)
-        for this, that in zip(cv.split(colour), cv.split(other_colour)):
-            pale |= faint(this, that, colour=True) | faint(that, this, colour=True)
+    if not binary:
+        # With two pixels of clear paper even a short, softened stroke
+        # can stand on its own. Its faint edge counts towards area, but
+        # only pixels above MIN_SUPPORT count towards the required core.
+        isolated = pale & cv.max(base, aligned)
+        mask = cv.max(mask, cv.add(isolated, isolated))
+        del isolated
+    details = _details(ref, other, transform, mapping, x, y, pale)
+    mask |= details
     if cv.countNonZero(pale):
         # Require coherent pale marks to avoid amplifying isolated JPEG noise.
         for (l, t, r, d), _ in groups(pale, 15):
             mask[t:d, l:r] |= pale[t:d, l:r]
-    raw = groups(mask, 3)
+    raw = groups(mask, 3, require_core=True)
     edges = set()
     if len(raw) <= MAX_REGIONS and _noisy(raw):
         # Rasterizers and substitute fonts can move many stroke edges by
         # a fraction of a point. Keep weak marks in the review evidence,
         # so a whole page of them does not bury a missing digit or a stamp.
         clear = unmatched(base, aligned, binary, 2) | unmatched(aligned, support, binary, 2) | pale
+        clear |= details
         for index, ((l, t, r, d), n) in enumerate(raw):
             if n < 50 and cv.countNonZero(clear[t:d, l:r]) < 3:
                 edges.add(index)
@@ -229,6 +310,13 @@ def per_page(left, right, diffs, extras):
             diffs[-1]["message"] += f" See evidence for {len(edges)} small marks along stroke edges."
     for index, (box, n) in enumerate(marks):
         touched = context(ref, box)
+        if other.scan and len(touched) > 1:
+            # A one-pixel fringe can touch the next letter in tightly set
+            # text. Keep the entire residual but expand to the letters
+            # under its interior when possible.
+            inside = expand(box, -1)
+            if inside[0] < inside[2] and inside[1] < inside[3]:
+                touched = [g for g in touched if intersects(g[0], inside)] or touched
         rect = union([box, *(r for r, _ in touched)])
         if not touched:
             rect = expand(rect, 2)

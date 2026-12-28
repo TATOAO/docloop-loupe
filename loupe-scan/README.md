@@ -105,6 +105,22 @@ layout IR and tolerance settings are ignored with warnings. The comparator
 uses the supplied PDFs. It does not compare file metadata, hidden text,
 unexported revisions or the validity of digital signatures.
 
+## Budgeting time for long files
+
+The 500-page limit applies to each input. The default 120 seconds cover
+the **whole comparison**. For example, at 2.75 seconds per page, even
+44 matched pages would exceed that deadline. Time a representative
+sample on the same machine with the same options. Read
+`provenance.duration_ms` in `response.json`. Allow extra time for dense
+pages, alignment, crops and OCR.
+
+For a ten-minute budget, use `--deadline-ms 600000` with `compare` or set
+the top-level `deadline_ms` to `600000` in a batch request. The maximum
+effective budget is 86,400,000 ms. On timeout the command exits with
+code 4. In `response.json`, `status` is `error` and `error.code` is `timeout`.
+There is no partial report for completed pages. Discard any leftover
+previews and retry in a fresh output directory.
+
 ## Reading the findings
 
 | Report field | Interpretation |
@@ -135,22 +151,31 @@ with no local findings. The raw ratio never decides the verdict.
    Repeated forms, swapped pages, or both adding and removing pages can
    make page correspondence ambiguous.
 2. PDFium draws both pages at 288 dpi on the digital page scale. A large
-   image takes precedence over a stale OCR layer. On the digital page a
-   second draw with text disabled checks which glyphs contribute visible
-   pixels. Character positions and extracted text can still be inaccurate
-   for overlapping objects, unusual fonts and malformed PDFs.
-3. The scanner fit uses page-wide phase correlation, oriented feature
-   matches and tracked corners. A bounded smooth correction is considered
-   only when many corners move coherently. The comparison includes margins
-   outside the common frame. The boxes are mapped back to the originals.
+   image takes precedence over a stale OCR layer. The scan heuristic
+   follows image placements through nested PDF forms and uses the lower
+   resolution along the two axes of the largest visible image. Overlapping
+   images and complex clip paths can overstate the visible image area.
+   On the digital page a second draw with text disabled checks which
+   glyphs contribute visible pixels. Character positions and extracted
+   text can still be inaccurate for overlapping objects, unusual fonts
+   and malformed PDFs.
+3. The scanner fit uses luminance, page-wide phase correlation, exact
+   quarter turns, oriented feature matches and tracked corners. A bounded
+   smooth correction is considered only when many corners move coherently.
+   The comparison includes margins outside the common frame. The boxes
+   are mapped back to the originals.
    Paper motion and a genuine global layout move are difficult to distinguish.
 4. Strong strokes are checked in both directions with a one-pixel search
    radius at the analysis resolution. On bilevel scans, unusually heavy
    strokes can add up to half a pixel to the support around reference ink.
-   The detector also checks isolated pale and coloured marks. Adjacent
-   residuals are grouped. Subtle opacity,
-   fine strokes, punctuation, near-identical glyphs and changes beside a
-   large mark may be missed. Digital-only page pairs use exact RGB changes.
+   A second check compares each stroke with its surroundings, using
+   all three colour channels on colour pages. This helps distinguish
+   grey digits on white paper and dark text on saturated highlights.
+   Isolated marks have a wider search for nearby ink. Adjacent residuals
+   are grouped. Low contrast, colour bleed, subtle opacity, fine strokes,
+   punctuation, near-identical glyphs and changes beside a large mark
+   can still defeat these checks. For example, a 7 pt digit substitution
+   can disappear at 200 dpi. Digital-only pairs use exact RGB changes.
 5. A scan below an estimated 125 dpi (180 dpi for a black-and-white
    two-level scan), poor registration, large page motion or many tiny
    residuals trigger review. On noisy pages, small marks supported by ink
@@ -162,12 +187,13 @@ with no local findings. The raw ratio never decides the verdict.
 
 Limits per input are 128 MiB and 500 pages. Other bounds include 1 MiB per
 request, 32 million pixels per raster or canvas, 32,000 pixels per axis,
-50,000 characters per page and 10,000 reported differences. Previews and OCR
-are limited to the first 100 eligible regions each, with a warning at the
-limit. PDF decoding and recognition run in a child process with a default
-120 s deadline and a 2 GiB address space limit on Linux. Use screened files
-and an isolated environment for untrusted material. This process boundary
-is not a sandbox.
+14 nested levels of nonempty PDF Form XObjects, 50,000 characters per
+page and 10,000 reported differences. Previews and OCR are limited to
+the first 100 eligible regions each, with a warning at the limit.
+PDF decoding and recognition run in a child process with a
+[deadline](#budgeting-time-for-long-files) and a 2 GiB address space
+limit on Linux. Use screened files and an isolated environment for
+untrusted material. This process boundary is not a sandbox.
 
 ## Checks
 

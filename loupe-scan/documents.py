@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 from contextlib import closing
-from ctypes import c_int
+from ctypes import c_float, c_int
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +18,7 @@ raw = pdfium.raw
 MAX_BYTES = 128 * 1024**2
 MAX_PAGES = 500
 MAX_PIXELS = 32_000_000
+MAX_FORM_DEPTH = 14  # PDFium helper's default 15 levels include the page itself
 ANALYSIS_SCALE = 4  # 288 dpi, independently of the raw pixel metric
 
 
@@ -189,18 +190,70 @@ class Sheet:
         return {"page": self.index, "bbox": pt}
 
 
+def _polygon(matrix, points):
+    polygon = np.float32([matrix.on_point(x, y) for x, y in points])
+    if not np.isfinite(polygon).all():
+        raise ValueError("invalid PDF image transform")
+    return polygon
+
+
+def _form_clip(obj, parent, clip):
+    # PDFium exposes a restricting Form /BBox as a rectangular clipping
+    # path on the enclosed object, in its parent's coordinates.
+    path = raw.FPDFPageObj_GetClipPath(obj)
+    if (not path or raw.FPDFClipPath_CountPaths(path) != 1
+            or raw.FPDFClipPath_CountPathSegments(path, 0) != 5):
+        return clip
+    points = []
+    x, y = c_float(), c_float()
+    for i in range(5):
+        segment = raw.FPDFClipPath_GetPathSegment(path, 0, i)
+        kind = raw.FPDF_SEGMENT_LINETO if i else raw.FPDF_SEGMENT_MOVETO
+        if (not segment or raw.FPDFPathSegment_GetType(segment) != kind
+                or not raw.FPDFPathSegment_GetPoint(segment, x, y)):
+            return clip
+        points.append((x.value, y.value))
+    box = _polygon(parent, points[:4])
+    if points[0] != points[-1] or not cv.isContourConvex(box):
+        return clip
+    area, clipped = cv.intersectConvexConvex(clip, box)
+    return clipped if area > 0 else None
+
+
 def image_info(page):
     """Do not let a stale text layer certify the pixels of a scanned page."""
     w, h = page.get_size()
     area = largest = 0
     pixels = None
-    for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE]):
-        x, y, u, v = obj.get_bounds()
-        visible = abs((u - x) * (v - y))
+    x, y, u, v = page.get_bbox()
+    page_box = np.float32([(0, 0), (u-x, 0), (u-x, v-y), (0, v-y)])
+    frames = [(pdfium.PdfMatrix().translate(-x, -y), page_box)]
+    kinds = [raw.FPDF_PAGEOBJ_IMAGE, raw.FPDF_PAGEOBJ_FORM]
+    for obj in page.get_objects(filter=kinds, max_depth=MAX_FORM_DEPTH + 1):
+        # PDFium includes the enclosing Form's /Matrix in child coordinates.
+        # Compose each placement (cm) once, from local space out to the page.
+        parent, clip = frames[obj.level]
+        matrix = obj.get_matrix().multiply(parent)
+        if clip is not None:
+            clip = _form_clip(obj, parent, clip)
+        if obj.type == raw.FPDF_PAGEOBJ_FORM:
+            if obj.level == MAX_FORM_DEPTH and raw.FPDFFormObj_CountObjects(obj):
+                raise Limit(f"more than {MAX_FORM_DEPTH} nested PDF forms")
+            frames[obj.level+1:] = [(matrix, clip)]
+            continue
+        if clip is None:
+            continue
+        quad = _polygon(matrix, [(0, 0), (1, 0), (1, 1), (0, 1)])
+        visible, _ = cv.intersectConvexConvex(clip, quad)
+        if visible <= 0:
+            continue
         area += visible
         if visible > largest:
             largest = visible
-            pixels = max(obj.get_px_size()) * max(w, h) / max(abs(u-x), abs(v-y))
+            # Density is set by the full image axes even when only part is visible.
+            px, py = obj.get_px_size()
+            density = min(px / math.hypot(matrix.a, matrix.b), py / math.hypot(matrix.c, matrix.d))
+            pixels = density * max(w, h)
     # A small logo on an otherwise empty page is not a scan.
     return area >= .35 * w * h, pixels if area >= .05 * w * h else None
 

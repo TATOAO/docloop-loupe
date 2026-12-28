@@ -1,0 +1,206 @@
+"""Generated scans with independently varied cell colour, ink and edits."""
+import unittest
+from unittest.mock import patch
+
+import cv2 as cv
+import numpy as np
+import pypdfium2 as pdfium
+from PIL import ImageDraw
+
+from alignment import register, warp
+from documents import sheets
+from evidence import Extras
+from regions import per_page
+from samples import HEIGHT, pdf, receipt, scan, text
+
+FILLS = ("1 1 1", "1 1 0", "1 .75 0", "0 1 0", "0 1 1",
+         "1 .95 .2", ".57 .82 .31", "1 1 .6", ".74 .84 .93")
+INKS = ("0 0 0", ".5 .5 .5", ".75 .75 .75")
+ORIGINAL, EDITED = "1358.00", "1356.00"
+
+
+def table(column, amount):
+    # One fill per row and one ink per column. Change just one column so
+    # the other two also serve as controls for the same scan and alignment.
+    parts = [text(20, 18, "Quarterly payments     19 Mar 2025", 13)]
+    for row, fill in enumerate(FILLS):
+        for col, colour in enumerate(INKS):
+            x, y = 18 + 91 * col, 39 + 21 * row
+            parts.append(f"q {fill} rg {x-5} {HEIGHT-y-5} 70 18 re f {colour} rg "
+                         + text(x, y, amount if col == column else ORIGINAL) + " Q")
+    return "\n".join(parts)
+
+
+def compare(before, after, dpi, noisy, reverse=False):
+    paper, _ = scan(after, dpi=dpi, noisy=noisy)
+    return compare_copy(before, paper, reverse)
+
+
+def compare_copy(before, paper, reverse=False):
+    with pdfium.PdfDocument(pdf(before)) as original, pdfium.PdfDocument(pdf((paper, ""))) as copy:
+        pair = (copy, original) if reverse else (original, copy)
+        diffs = []
+        page = per_page(*sheets(*pair, 0, 0), diffs, Extras(None, None))
+    return page, diffs
+
+
+class TestContrast(unittest.TestCase):
+    def test_fill_ink_and_edit_matrix(self):
+        for dpi, noisy in ((300, False), (200, True)):
+            for col, ink in enumerate(INKS):
+                for old, new in ((ORIGINAL, EDITED), (ORIGINAL, ""), ("", ORIGINAL), ("", "")):
+                    with self.subTest(dpi=dpi, ink=ink, before=old, after=new):
+                        page, diffs = compare(table(col, old), table(col, new), dpi, noisy, reverse=noisy)
+                        self.assertEqual(page["method"], "registered")
+                        if old == new:
+                            self.assertEqual(diffs, [])
+                            continue
+                        # Many small changes can trigger a noise warning.
+                        # Each edit must still be a finding on both originals.
+                        self.assertIn(page.get("review"), (None, "noise"))
+                        marks = [d for d in diffs if d["kind"] == "visual.region"]
+                        self.assertEqual(len(marks), len(FILLS), diffs)
+                        for row, d in enumerate(marks):
+                            with self.subTest(fill=FILLS[row]):
+                                if new == EDITED:
+                                    self.assertEqual(d["right" if noisy else "left"]["text"], "8")
+                                for side in ("left", "right"):
+                                    x, y, u, v = d[side]["bbox"]
+                                    self.assertAlmostEqual((y + v) / 2, 35 + 21 * row, delta=4)
+                                    self.assertAlmostEqual((x + u) / 2, 41 + 91 * col, delta=4)
+                                    self.assertLess(u - x, 10 if new == EDITED else 52)
+                                    self.assertLess(v - y, 13)
+            self.assertEqual(compare(table(0, ORIGINAL), table(0, ORIGINAL), dpi, noisy)[1], [])
+
+    def test_registration_and_digit_changes_on_a_grey_only_page(self):
+        def grey(amount):
+            return "\n".join(f"{level/100} g " + text(26, 29 + i*26, "Amount payable in USD    " + amount)
+                             for i, level in enumerate(range(40, 76, 5)))
+
+        for amount in (ORIGINAL, EDITED):
+            page, diffs = compare(grey(ORIGINAL), grey(amount), 200, True)
+            self.assertNotIn("review", page)
+            self.assertEqual([d["left"]["text"] for d in diffs], [] if amount == ORIGINAL else ["8"] * 8)
+
+    def test_light_ink_can_guide_registration_without_any_black(self):
+        for after in (ORIGINAL, EDITED):
+            page, diffs = compare(".65 g " + receipt(), ".65 g " + receipt(after), 200, True)
+            self.assertNotIn("review", page)
+            self.assertEqual([d["left"]["text"] for d in diffs], [] if after == ORIGINAL else ["8"])
+
+    def test_jpeg_colour_loss_and_actual_decimal_deletion(self):
+        # The first two pairs have nearly identical luminance. JPEG
+        # subsampling blurs the period even on the unedited copy.
+        def cell(fill, shade, amount):
+            return receipt("", extra=f"{fill} rg 135 100 70 18 re f {shade} g " + text(140, 135, amount))
+
+        for fill, shade in (("0 1 1", .7), ("0 0 1", .11), (".15 .15 .15", 1)):
+            for after, expected in ((ORIGINAL, []), (EDITED, ["8"]), ("1358 00", ["."])):
+                with self.subTest(fill=fill, shade=shade, after=after):
+                    before = cell(fill, shade, ORIGINAL)
+                    page, diffs = compare(before, cell(fill, shade, after), 200, True)
+                    self.assertNotIn("review", page)
+                    self.assertEqual([d["left"].get("text") for d in diffs], expected)
+
+    def test_colour_stamp_does_not_flag_a_grey_header(self):
+        source = receipt(extra=".89 g 20 18 240 12 re f")
+        paper, _ = scan(source, dpi=288)
+        # Uniform exposure change on the whole sheet. Only the stamp is new.
+        paper = paper.point(lambda value: round(.92 * value))
+        ImageDraw.Draw(paper).rectangle((904, 396, 993, 528), fill="red")
+        _, diffs = compare_copy(source, paper)
+        self.assertEqual(len(diffs), 1, diffs)
+        for side in ("left", "right"):
+            x, y, u, v = diffs[0][side]["bbox"]
+            self.assertTrue(224 < x < 236 < u < 251 and 97 < y < 110 < v < 134, diffs)
+
+    def test_highlight_lost_in_a_two_level_scan(self):
+        for fill in ("1 1 1", "1 1 0"):
+            source = receipt(extra=f"{fill} rg 20 15 80 10 re f")
+            image, _ = scan(source, dpi=200)
+            paper = image.convert("L").point(lambda v: 255 if v > 127 else 0)
+            page, diffs = compare_copy(source, paper)
+            self.assertTrue(page["bilevel"])
+            self.assertEqual(len(diffs), int(fill == "1 1 0"), diffs)
+            for mark in diffs:
+                for side in ("left", "right"):
+                    x, y, u, v = mark[side]["bbox"]
+                    self.assertTrue(18 < x < 60 < u < 102 and 213 < y < 220 < v < 227, mark)
+
+    def test_soft_comma_tail_and_faint_noise(self):
+        source = receipt(extra="100 24 1 1 re f 140 24 1 1 re f")
+        paper, _ = scan(source, dpi=288)
+        draw = ImageDraw.Draw(paper)
+        # Two dots. The first has a small tail with a softened edge.
+        # An equally sized faint patch under the second has no dark core.
+        for x, top, bottom in ((401, 150, 181), (561, 183, 185)):
+            draw.line((x, 866, x + 1, 866), fill=(top,) * 3)
+            draw.line((x, 867, x + 1, 867), fill=(bottom,) * 3)
+        _, diffs = compare_copy(source, paper)
+        self.assertEqual(len(diffs), 1, diffs)
+        (change,) = diffs
+        for side in ("left", "right"):
+            x, y, u, v = change[side]["bbox"]
+            self.assertTrue(99 < x < 101 < u < 102 and 215 < y < 217 < v < 218, change)
+
+    def test_scan_fringe_does_not_quote_the_next_character(self):
+        source = receipt(extra="BT /CJK 20 Tf 35 20 Td (AA) Tj ET")
+        paper, _ = scan(source, dpi=288)
+        # A stroke on the first character reaches one pixel into the
+        # second character's bounding box at x = 47 pt.
+        ImageDraw.Draw(paper).rectangle((178, 847, 188, 849), fill="black")
+        _, diffs = compare_copy(source, paper)
+        self.assertEqual(len(diffs), 1, diffs)
+        (change,) = diffs
+        self.assertEqual(change["left"]["text"], "\u65e5")
+        for side in ("left", "right"):
+            self.assertAlmostEqual(change[side]["bbox"][2], 47.25, delta=.25)
+
+    def test_exact_turns_when_registration_uses_a_thumbnail(self):
+        # The translation of a quarter turn depends on the last pixel index.
+        # Scaling that index up from the thumbnail shifts narrow strokes.
+        ink = np.zeros((1477, 603), np.uint8)
+        ink[244:250, 51:378] = 255
+        ink[300:1151, 385:389] = 192
+        for n in (1, 2, 3):
+            rotated = np.rot90(ink, n).copy()
+            matrix, score = register(ink, rotated)
+            self.assertAlmostEqual(score, 1.)
+            self.assertTrue(np.array_equal(warp(rotated, matrix, ink.shape), ink))
+
+    def test_skew_with_a_repeated_row_match(self):
+        page = np.zeros((750, 620), np.uint8)
+        for i, y in enumerate(range(60, 692, 25)):
+            for x in range(40, 470, 100):
+                cv.putText(page, "000.00", (x, y), cv.FONT_HERSHEY_SIMPLEX, .54, 255, 1, cv.LINE_AA)
+            cv.putText(page, f"{i:03}", (520, y), cv.FONT_HERSHEY_SIMPLEX, .54, 255, 1, cv.LINE_AA)
+        expected = cv.getRotationMatrix2D((310, 375), -1, 1)
+        expected[:, 2] += [-3, 1]
+        copy = cv.warpAffine(page, expected, (620, 750))
+        # Fix just the ambiguous feature match, two rows away. The global
+        # alignment must recover the true row from the numbered column.
+        wrong = expected.copy()
+        wrong[:, 2] += wrong[:, :2] @ [0, 50]
+        with patch("alignment._coarse", return_value=[wrong]):
+            matrix, score = register(page, copy)
+        self.assertGreater(score, .89)
+        np.testing.assert_allclose(matrix, expected, atol=.2)
+
+    def test_punctuation_with_jpeg_noise(self):
+        for size in (7, 8, 9):
+            period, comma = ORIGINAL, "1358,00"
+            for a, b in ((period, period), (comma, comma), (period, comma), (comma, period)):
+                with self.subTest(size=size, before=a, after=b):
+                    page, diffs = compare(receipt(a, size), receipt(b, size), 200, True)
+                    self.assertNotIn("review", page)
+                    if a == b:
+                        self.assertEqual(diffs, [])
+                    else:
+                        self.assertEqual(len(diffs), 1, diffs)
+                        change = diffs[0]
+                        self.assertEqual(change["kind"], "visual.region")
+                        for side in ("left", "right"):
+                            x, y, u, v = change[side]["bbox"]
+                            self.assertAlmostEqual((x + u) / 2, 140 + 2.36 * size, delta=3)
+                            self.assertAlmostEqual((y + v) / 2, 135, delta=3)
+                            self.assertLess(u - x, 5)
