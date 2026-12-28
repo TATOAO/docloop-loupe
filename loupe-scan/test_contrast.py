@@ -88,6 +88,82 @@ class TestContrast(unittest.TestCase):
             self.assertNotIn("review", page)
             self.assertEqual([d["left"]["text"] for d in diffs], [] if after == ORIGINAL else ["8"])
 
+    def test_rounding_a_rule_and_removing_it(self):
+        # The frame fixes page alignment. PDFium can round a third of a
+        # point of local drift to two pixels at 288 dpi.
+        frame = "2 w 2.5 2.5 27 27 re S"
+
+        def rule(y):
+            return f"{frame} .4 g 7 {y} 18 1.25 re f"
+
+        original = rule(15 + 2/3)
+        self.assertEqual(compare(original, rule(15 + 1/3), 288, False)[1], [])
+        page, diffs = compare(original, frame, 288, False)
+        self.assertNotIn("review", page)
+        self.assertEqual([d["kind"] for d in diffs], ["visual.region"])
+        for side in ("left", "right"):
+            x, y, u, v = diffs[0][side]["bbox"]
+            self.assertLessEqual(x, 7)
+            self.assertGreaterEqual(u, 25)
+            self.assertAlmostEqual((y + v) / 2, HEIGHT - 16, delta=1)
+            self.assertLess(v - y, 4)
+
+    def test_short_stroke_in_a_seven_point_amount(self):
+        # Generate a fresh scan for each direction. Swapping the arguments
+        # would leave the same glyph on the lower-resolution side.
+        for noisy in (False, True):
+            for before in (ORIGINAL, EDITED):
+                for after in (ORIGINAL, EDITED):
+                    with self.subTest(noisy=noisy, before=before, after=after):
+                        page, diffs = compare(receipt(before, 7), receipt(after, 7), 200, noisy)
+                        self.assertNotIn("review", page)
+                        if before == after:
+                            self.assertEqual(diffs, [])
+                            continue
+                        self.assertEqual(len(diffs), 1, diffs)
+                        self.assertEqual(diffs[0]["left"]["text"], before[3])
+                        for side in ("left", "right"):
+                            x, y, u, v = diffs[0][side]["bbox"]
+                            self.assertAlmostEqual((x + u) / 2, 154, delta=3)
+                            self.assertAlmostEqual((y + v) / 2, 133, delta=3)
+                            self.assertLess(u - x, 6)
+
+    def test_multiple_small_digits_keep_individual_findings(self):
+        def amounts(value):
+            parts = [text(13, 19, "Recent customer transactions", 13)]
+            for i in range(12):
+                row, col = divmod(i, 3)
+                x, y = 19 + col * 90, 44 + row * 42
+                parts.append(text(x, y, f"Ref {i:02d}", 8))
+                parts.append(text(x + 26, y, value, 7 + row))
+            return "\n".join(parts)
+
+        for noisy in (False, True):
+            for before in (ORIGINAL, EDITED):
+                for after in (ORIGINAL, EDITED):
+                    with self.subTest(noisy=noisy, before=before, after=after):
+                        page, diffs = compare(amounts(before), amounts(after), 200, noisy)
+                        if before == after:
+                            self.assertEqual(diffs, [])
+                            continue
+                        self.assertIn(page.get("review"), (None, "noise"))
+                        marks = [d for d in diffs if d["kind"] == "visual.region"]
+                        self.assertEqual(len(marks), 12, diffs)
+                        seen = set()
+                        for mark in marks:
+                            # One row can have slightly different stroke heights.
+                            l, t, r, b = mark["left"]["bbox"]
+                            col = round(((l + r) / 2 - 59) / 90)
+                            row = round(((t + b) / 2 - 41) / 42)
+                            seen.add((row, col))
+                            self.assertEqual(mark["left"]["text"], before[3])
+                            for side in ("left", "right"):
+                                x, y, u, v = mark[side]["bbox"]
+                                self.assertAlmostEqual((x + u) / 2, 59 + col * 90 + row * 2, delta=4)
+                                self.assertAlmostEqual((y + v) / 2, 41 + row * 42, delta=4)
+                                self.assertLess(u - x, 7)
+                        self.assertEqual(seen, {divmod(i, 3) for i in range(12)})
+
     def test_jpeg_colour_loss_and_actual_decimal_deletion(self):
         # The first two pairs have nearly identical luminance. JPEG
         # subsampling blurs the period even on the unedited copy.

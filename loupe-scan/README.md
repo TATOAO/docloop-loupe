@@ -171,8 +171,14 @@ with no local findings. The raw ratio never decides the verdict.
    A second check compares each stroke with its surroundings, using
    all three colour channels on colour pages. This helps distinguish
    grey digits on white paper and dark text on saturated highlights.
-   Isolated marks have a wider search for nearby ink. Adjacent residuals
-   are grouped. Low contrast, colour bleed, subtle opacity, fine strokes,
+   A short stroke can also qualify if it changes both the total ink in
+   a small patch and the contrast at adjacent pixels. Long weak edges
+   can come from rounding during rasterization, so only small groups of
+   pixels get this extra check. It skips bilevel scans, low resolution,
+   poor alignment and pages already crowded with weak marks. Isolated
+   marks have a wider search for nearby ink.
+
+   Low contrast, colour bleed, subtle opacity, fine strokes,
    punctuation, near-identical glyphs and changes beside a large mark
    can still defeat these checks. For example, a 7 pt digit substitution
    can disappear at 200 dpi. Digital-only pairs use exact RGB changes.

@@ -15,6 +15,9 @@ MIN_SUPPORT = 80
 MIN_INK = 145
 MIN_ISOLATED = 66
 MIN_SCORE = .64
+MIN_SCAN_DPI = 125
+SMALL_MARK = 20
+MANY_REGIONS = 30
 MAX_REGIONS = 500
 
 
@@ -80,8 +83,9 @@ def _outside(a, b):
     return cv.max(cv.subtract(a, cv.dilate(b, cross)), cv.subtract(cv.erode(b, cross), a))
 
 
-def _details(ref, other, transform, mapping, x, y, pale):
+def _details(ref, other, transform, mapping, origin, pale, strokes):
     """Look for local changes in contrast, including light text on a dark fill."""
+    x, y = origin
     h, w = ref.rgb.shape[:2]
 
     def project_pair(left, right):
@@ -101,7 +105,7 @@ def _details(ref, other, transform, mapping, x, y, pale):
     del left, right
     binary = ref.bilevel or other.bilevel
     if binary and colour is None:
-        return np.zeros_like(pale)
+        return np.zeros_like(pale), None
     channels = (0, 1, 2) if colour is not None else (None,)
     energy = np.zeros(pale.shape, np.float32)
     residual = np.zeros_like(energy)
@@ -125,8 +129,8 @@ def _details(ref, other, transform, mapping, x, y, pale):
     # Compare RGB distances, so a single blurred channel doesn't outweigh
     # two matching ones. Require half the local contrast and a noise floor
     # of 14 levels RMS before the signed contrast was scaled to fit a byte.
+    cv.threshold(residual, 7**2 * len(channels), 0, cv.THRESH_TOZERO, dst=residual)
     energy *= .25
-    cv.max(energy, 7**2 * len(channels), dst=energy)
     mask = cv.compare(residual, energy, cv.CMP_GT)
     if binary:
         # Thresholding can change every grey edge. Still report lost colour,
@@ -135,11 +139,22 @@ def _details(ref, other, transform, mapping, x, y, pale):
     # A two-by-two core excludes isolated colour speckles and single-pixel
     # edges. Use opposite anchors so the opening doesn't shift the result.
     core = np.ones((2, 2), np.uint8)
-    return cv.dilate(cv.erode(mask, core), core, anchor=(0, 0))
+    mask = cv.dilate(cv.erode(mask, core), core, anchor=(0, 0))
+    fine = None
+    if strokes is not None:
+        # For an independently detected stroke, require a quarter of the
+        # local contrast at its centre and an eighth along its soft edge.
+        # These are squared distances. The noise floor still applies.
+        energy *= .25
+        centre = strokes & cv.compare(residual, energy, cv.CMP_GT)
+        if cv.countNonZero(centre):
+            energy *= .25
+            fine = cv.dilate(centre, None) & cv.compare(residual, energy, cv.CMP_GT)
+    return mask, fine
 
 
-def groups(residual, minimum, *, require_core=False):
-    """Bridge gaps inside a word, then shrink each box back to the actual evidence."""
+def groups(residual, minimum, *, require_core=False, trim_fine=None):
+    """Group nearby signals and optionally trim the short-stroke mask in place."""
     if not cv.countNonZero(residual):
         return []
     kernel = np.ones((11, 25), np.uint8)
@@ -150,8 +165,13 @@ def groups(residual, minimum, *, require_core=False):
     result = []
     for i, (x, y, w, h, _) in enumerate(stats[1:].tolist(), 1):
         patch = residual[y:y+h, x:x+w]
-        pixels = cv.bitwise_and(patch, patch, mask=cv.compare(labels[y:y+h, x:x+w], i, cv.CMP_EQ))
+        component = cv.compare(labels[y:y+h, x:x+w], i, cv.CMP_EQ)
+        pixels = cv.bitwise_and(patch, patch, mask=component)
         n = cv.countNonZero(pixels)
+        if trim_fine is not None and n >= SMALL_MARK:
+            # A long weak edge can come from rasterizing the same line
+            # at another resolution. Keep its original support test.
+            trim_fine[y:y+h, x:x+w] &= cv.bitwise_not(component)
         if n < minimum:
             continue
         # A long antialiased edge can move by a pixel on resampling. Require
@@ -178,10 +198,10 @@ def _canvas(ref, other, matrix):
 
 
 def _noisy(marks):
-    return sum(n < 20 for _, n in marks) >= 8
+    return sum(n < SMALL_MARK for _, n in marks) >= 8
 
 
-def _scan(ref, other):
+def _scan(ref, other, dpi):
     a, b = ink(ref.rgb), ink(other.rgb)
     if not cv.countNonZero(a) or not cv.countNonZero(b):
         m, score = np.eye(2, 3), 0.0
@@ -196,6 +216,14 @@ def _scan(ref, other):
     binary = ref.bilevel or other.bilevel
     support = support_for_binary(base, aligned) if other.bilevel else base
     mask = cv.max(unmatched(base, aligned, binary), unmatched(aligned, support, binary))
+    strokes = None
+    if not binary and dpi >= MIN_SCAN_DPI and score >= MIN_SCORE and cv.countNonZero(mask):
+        # A shifted edge leaves an opposing edge nearby. An added or
+        # missing stroke must also change the mean ink in a small patch
+        # by about a tenth of the full intensity range.
+        net = cv.absdiff(cv.blur(base, (7, 7)), cv.blur(aligned, (7, 7)))
+        strokes = cv.compare(mask, 0, cv.CMP_GT) & cv.compare(net, 25, cv.CMP_GE)
+        del net
     pale = cv.bitwise_or(faint(base, aligned), faint(aligned, base))
     if not binary:
         # With two pixels of clear paper even a short, softened stroke
@@ -204,13 +232,22 @@ def _scan(ref, other):
         isolated = pale & cv.max(base, aligned)
         mask = cv.max(mask, cv.add(isolated, isolated))
         del isolated
-    details = _details(ref, other, transform, mapping, x, y, pale)
+    details, fine = _details(ref, other, transform, mapping, (x, y), pale, strokes)
+    del strokes
     mask |= details
     if cv.countNonZero(pale):
         # Require coherent pale marks to avoid amplifying isolated JPEG noise.
         for (l, t, r, d), _ in groups(pale, 15):
             mask[t:d, l:r] |= pale[t:d, l:r]
-    raw = groups(mask, 3, require_core=True)
+    raw = groups(mask, 3, require_core=True, trim_fine=fine)
+    # Widespread weak edges can be a font substitution. Avoid promoting
+    # more of them on a page already headed for whole-page review.
+    crowded = len(raw) > MANY_REGIONS and _noisy(raw)
+    if fine is not None and not crowded and cv.countNonZero(fine):
+        details |= fine
+        mask |= fine
+        raw = groups(mask, 3, require_core=True)
+    del fine
     edges = set()
     if len(raw) <= MAX_REGIONS and _noisy(raw):
         # Rasterizers and substitute fonts can move many stroke edges by
@@ -262,7 +299,7 @@ def _review(info, ref, other, score, m, marks):
     scale = np.sqrt(np.linalg.det(m[:, :2]))
     if drift > .08 * max(w, h) or not .85 <= scale <= 1.15:
         return "motion", "Large page motion could conceal a move, crop or page swap."
-    minimum = 180 if ref.bilevel or other.bilevel else 125
+    minimum = 180 if ref.bilevel or other.bilevel else MIN_SCAN_DPI
     if info.get("estimated_scan_dpi", 300) < minimum:
         return "resolution", "The scan resolution may hide or distort characters."
     if _noisy(marks):
@@ -277,9 +314,12 @@ def per_page(left, right, diffs, extras):
     info = {"left": left.index, "right": right.index, "scans": [s for s, p in zip(SIDES, (left, right)) if p.scan]}
     if left.size == right.size and np.array_equal(left.rgb, right.rgb):
         return {**info, "method": "equal_rasters"}
+    densities = [s.source_px * 72 / max(ref.size) for s in (ref, other) if s.scan and s.source_px]
+    if densities:
+        info["estimated_scan_dpi"] = round(min(densities))
     edges = set()
     if other.scan:
-        m, score, aligned, marks, local, edges = _scan(ref, other)
+        m, score, aligned, marks, local, edges = _scan(ref, other, info.get("estimated_scan_dpi", 300))
         info.update(method="registered", reference=SIDES[int(swap)], score=round(score, 5),
                     bilevel=ref.bilevel or other.bilevel,
                     reference_to_scan_px=m.round(6).tolist(), local_correction=bool(local))
@@ -291,9 +331,6 @@ def per_page(left, right, diffs, extras):
             diffs.append({"kind": "layout.position", "level": 3, "severity": extent / (1 + extent),
                           "left": {"page": left.index}, "right": {"page": right.index}, "confidence": 1.,
                           "message": "Page extents differ"})
-    densities = [s.source_px * 72 / max(ref.size) for s in (ref, other) if s.scan and s.source_px]
-    if densities:
-        info["estimated_scan_dpi"] = round(min(densities))
     review = _review(info, ref, other, score, m, marks)
     edge_marks = []
     if review:
@@ -302,7 +339,7 @@ def per_page(left, right, diffs, extras):
                       "left": {"page": left.index, "bbox": [0, 0, *left.size]},
                       "right": {"page": right.index, "bbox": [0, 0, *right.size]},
                       "message": "Review both pages in full. " + reason})
-        if info["review"] == "alignment" and len(marks) > 30:
+        if info["review"] == "alignment" and len(marks) > MANY_REGIONS:
             info["unreliable_regions"] = len(marks)
             return info
         if edges:
